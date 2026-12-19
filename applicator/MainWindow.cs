@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -39,6 +40,27 @@ namespace Purify
         private readonly Button restore = MakeButton("还原客户端");
         private readonly LinkLabel selectAll = MakeLink("全选");
         private readonly LinkLabel clearAll = MakeLink("全不选");
+        private const int BaseDpi = 96;
+        private const int WmDpiChanged = 0x02E0;
+        private const uint SwpNoZOrder = 0x0004;
+        private const uint SwpNoActivate = 0x0010;
+        private readonly List<TableLayoutPanel> spacedCards = new List<TableLayoutPanel>();
+        private readonly List<TableLayoutPanel> allCards = new List<TableLayoutPanel>();
+        private readonly List<Label> headings = new List<Label>();
+        private readonly int systemDpi;
+        private int currentDpi;
+        private Font titleFont;
+        private Font headingFont;
+        private Font bodyFont;
+        private TableLayoutPanel headerPanel;
+        private Label titleLabel;
+        private Label subtitleLabel;
+        private TableLayoutPanel bodyPanel;
+        private TableLayoutPanel clientRow;
+        private Panel installPathBorder;
+        private TableLayoutPanel activityRow;
+        private Panel statusPanel;
+        private Label detailsLabel;
         private readonly ProgressBar progress = new ProgressBar { Dock = DockStyle.Right, Width = 92, Visible = false };
         private ClientDirectory verifiedClient;
         private Scheme verifiedScheme;
@@ -46,42 +68,69 @@ namespace Purify
         private bool busy;
         private bool updatingOptions;
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Rect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForSystem();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
         internal MainWindow()
         {
+            systemDpi = ReadSystemDpi();
+            currentDpi = systemDpi;
             Text = "百度网盘纯净补丁";
-            Font = new Font("Microsoft YaHei UI", 9.5f);
             BackColor = Canvas;
             ForeColor = Ink;
-            AutoScaleMode = AutoScaleMode.Font;
+            AutoScaleMode = AutoScaleMode.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(830, 730);
-            MinimumSize = new Size(640, 690);
+            ApplyFonts(currentDpi);
 
             var layout = Table();
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var header = Table();
-            header.BackColor = Navy;
-            header.Padding = new Padding(24, 15, 24, 16);
-            header.Controls.Add(new Label {
-                Text = Text, ForeColor = Color.White, Font = new Font(Font.FontFamily, 21, FontStyle.Bold), AutoSize = true
-            }, 0, 0);
-            header.Controls.Add(new Label {
+            headerPanel = Table();
+            headerPanel.BackColor = Navy;
+            titleLabel = new Label {
+                Text = Text, ForeColor = Color.White, Font = titleFont, AutoSize = true
+            };
+            subtitleLabel = new Label {
                 Text = "检查已安装的客户端，选择要移入备份的项目。",
-                ForeColor = Color.FromArgb(206, 219, 241), AutoSize = true, Margin = new Padding(3, 5, 0, 0)
-            }, 0, 1);
-            layout.Controls.Add(header, 0, 0);
+                ForeColor = Color.FromArgb(206, 219, 241), AutoSize = true
+            };
+            headerPanel.Controls.Add(titleLabel, 0, 0);
+            headerPanel.Controls.Add(subtitleLabel, 0, 1);
+            layout.Controls.Add(headerPanel, 0, 0);
 
-            var body = Table();
-            body.Padding = new Padding(22, 16, 22, 16);
-            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            body.Controls.Add(ClientCard(), 0, 0);
-            body.Controls.Add(OptionsCard(), 0, 1);
-            body.Controls.Add(ActivityCard(), 0, 2);
-            layout.Controls.Add(body, 0, 1);
+            bodyPanel = Table();
+            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bodyPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            bodyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bodyPanel.Controls.Add(ClientCard(), 0, 0);
+            bodyPanel.Controls.Add(OptionsCard(), 0, 1);
+            bodyPanel.Controls.Add(ActivityCard(), 0, 2);
+            layout.Controls.Add(bodyPanel, 0, 1);
             Controls.Add(layout);
+
+            ApplyDpiMetrics(currentDpi);
+            Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int minW = Math.Min(S(640), work.Width);
+            int minH = Math.Min(S(690), Math.Max(S(480), work.Height - S(24)));
+            MinimumSize = new Size(minW, minH);
+            ClientSize = new Size(
+                Math.Min(S(830), Math.Max(minW, work.Width - S(48))),
+                Math.Min(S(730), Math.Max(minH - S(40), work.Height - S(72))));
 
             installPath.TextChanged += (sender, e) => ResetClient();
             browse.Click += ChooseDirectory;
@@ -97,16 +146,185 @@ namespace Purify
             ResetClient();
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int windowDpi = ReadWindowDpi(Handle);
+            if (windowDpi > 0 && windowDpi != currentDpi)
+            {
+                currentDpi = windowDpi;
+                ApplyFonts(currentDpi);
+                ApplyDpiMetrics(currentDpi);
+                ResizeColumns();
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmDpiChanged && IsHandleCreated)
+            {
+                int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                if (newDpi > 0 && newDpi != currentDpi)
+                {
+                    Rect suggested = (Rect)Marshal.PtrToStructure(m.LParam, typeof(Rect));
+                    SuspendLayout();
+                    try
+                    {
+                        currentDpi = newDpi;
+                        ApplyFonts(newDpi);
+                        ApplyDpiMetrics(newDpi);
+                        Rectangle work = Screen.FromHandle(Handle).WorkingArea;
+                        int minW = Math.Min(S(640), work.Width);
+                        int minH = Math.Min(S(690), Math.Max(S(480), work.Height - S(24)));
+                        if (newDpi < systemDpi || minW < MinimumSize.Width || minH < MinimumSize.Height)
+                            MinimumSize = new Size(minW, minH);
+                        SetWindowPos(
+                            Handle, IntPtr.Zero,
+                            suggested.Left, suggested.Top,
+                            Math.Max(minW, suggested.Right - suggested.Left),
+                            Math.Max(minH, suggested.Bottom - suggested.Top),
+                            SwpNoZOrder | SwpNoActivate);
+                        MinimumSize = new Size(minW, minH);
+                    }
+                    finally
+                    {
+                        ResumeLayout(true);
+                    }
+                    ResizeColumns();
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (titleFont != null) titleFont.Dispose();
+                if (headingFont != null) headingFont.Dispose();
+                if (bodyFont != null) bodyFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private int S(int value)
+        {
+            return (int)Math.Round(value * currentDpi / (double)BaseDpi);
+        }
+
+        private Padding SP(int left, int top, int right, int bottom)
+        {
+            return new Padding(S(left), S(top), S(right), S(bottom));
+        }
+
+        private void ApplyFonts(int dpi)
+        {
+            float scale = dpi / (float)systemDpi;
+            Font oldBody = bodyFont;
+            Font oldTitle = titleFont;
+            Font oldHeading = headingFont;
+            bodyFont = new Font("Microsoft YaHei UI", 9.5f * scale);
+            titleFont = new Font(bodyFont.FontFamily, 21f * scale, FontStyle.Bold);
+            headingFont = new Font(bodyFont.FontFamily, 11f * scale, FontStyle.Bold);
+            Font = bodyFont;
+            if (titleLabel != null) titleLabel.Font = titleFont;
+            foreach (Label heading in headings) heading.Font = headingFont;
+            if (oldBody != null) oldBody.Dispose();
+            if (oldTitle != null) oldTitle.Dispose();
+            if (oldHeading != null) oldHeading.Dispose();
+        }
+
+        private void ApplyDpiMetrics(int dpi)
+        {
+            currentDpi = dpi;
+            headerPanel.Padding = SP(24, 15, 24, 16);
+            subtitleLabel.Margin = SP(3, 5, 0, 0);
+            bodyPanel.Padding = SP(22, 16, 22, 16);
+
+            foreach (TableLayoutPanel card in allCards)
+                card.Padding = SP(16, 12, 16, 12);
+            foreach (TableLayoutPanel card in spacedCards)
+                card.Margin = SP(0, 0, 0, 12);
+            foreach (Label heading in headings)
+                heading.Margin = SP(0, 0, 0, 8);
+            if (detailsLabel != null)
+                detailsLabel.Margin = SP(0, 10, 0, 6);
+
+            ScaleButton(browse, false);
+            ScaleButton(check, false);
+            ScaleButton(restore, false);
+            ScaleButton(apply, true);
+            selectAll.Margin = SP(10, 2, 0, 8);
+            clearAll.Margin = SP(10, 2, 0, 8);
+
+            int rowHeight = Math.Max(S(35), Math.Max(browse.PreferredSize.Height, apply.PreferredSize.Height));
+            clientRow.RowStyles[0].Height = rowHeight;
+            activityRow.RowStyles[0].Height = rowHeight;
+            installPathBorder.Margin = SP(0, 0, 10, 0);
+            compatibility.Margin = SP(0, 8, 0, 0);
+            videoPreview.Margin = SP(0, 0, 0, 8);
+            count.Margin = SP(0, 8, 0, 0);
+            statusPanel.Padding = SP(0, 7, 12, 7);
+            progress.Width = S(92);
+            details.Height = S(83);
+            if (options.Columns.Count == 2 && options.ClientSize.Width <= 0)
+            {
+                options.Columns[0].Width = S(235);
+                options.Columns[1].Width = S(460);
+            }
+            CenterInstallPath();
+        }
+
+        private void ScaleButton(Button button, bool primary)
+        {
+            button.MinimumSize = new Size(S(86), S(35));
+            button.Margin = SP(0, 0, primary ? 0 : 7, 0);
+            button.Padding = SP(8, 1, 8, 1);
+        }
+
+        private void CenterInstallPath()
+        {
+            if (installPathBorder == null) return;
+            int top = Math.Max(0, (installPathBorder.ClientSize.Height - installPath.PreferredHeight) / 2);
+            int side = S(9);
+            installPathBorder.Padding = new Padding(side, top, side, 0);
+        }
+
+        private static int ReadSystemDpi()
+        {
+            try
+            {
+                int dpi = (int)GetDpiForSystem();
+                if (dpi > 0) return dpi;
+            }
+            catch (EntryPointNotFoundException) { }
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                return (int)Math.Round(g.DpiX);
+        }
+
+        private static int ReadWindowDpi(IntPtr hwnd)
+        {
+            try
+            {
+                int dpi = (int)GetDpiForWindow(hwnd);
+                if (dpi > 0) return dpi;
+            }
+            catch (EntryPointNotFoundException) { }
+            return ReadSystemDpi();
+        }
+
         private TableLayoutPanel ClientCard()
         {
             var card = Card(true);
             card.Controls.Add(Heading("客户端目录"), 0, 0);
-            var row = Table(3);
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            row.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
-            var border = new Panel {
-                Dock = DockStyle.Fill, Margin = new Padding(0, 0, 10, 0), Padding = new Padding(9, 0, 9, 0),
+            clientRow = Table(3);
+            clientRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            clientRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            clientRow.RowStyles.Add(new RowStyle(SizeType.Absolute, S(35)));
+            installPathBorder = new Panel {
+                Dock = DockStyle.Fill,
                 BackColor = Field, BorderStyle = BorderStyle.FixedSingle
             };
             installPath.BorderStyle = BorderStyle.None;
@@ -114,16 +332,13 @@ namespace Purify
             installPath.ForeColor = Ink;
             installPath.Dock = DockStyle.Fill;
             // A single-line text box keeps its preferred height, so center it in the taller input frame.
-            border.Resize += (sender, e) => {
-                int top = Math.Max(0, (border.ClientSize.Height - installPath.PreferredHeight) / 2);
-                border.Padding = new Padding(9, top, 9, 0);
-            };
-            border.Controls.Add(installPath);
-            row.Controls.Add(border, 0, 0);
-            row.Controls.Add(browse, 1, 0);
-            row.Controls.Add(check, 2, 0);
-            card.Controls.Add(row, 0, 1);
-            FormatCaption(compatibility, new Padding(0, 8, 0, 0));
+            installPathBorder.Resize += (sender, e) => CenterInstallPath();
+            installPathBorder.Controls.Add(installPath);
+            clientRow.Controls.Add(installPathBorder, 0, 0);
+            clientRow.Controls.Add(browse, 1, 0);
+            clientRow.Controls.Add(check, 2, 0);
+            card.Controls.Add(clientRow, 0, 1);
+            FormatCaption(compatibility, Padding.Empty);
             card.Controls.Add(compatibility, 0, 2);
             return card;
         }
@@ -143,14 +358,14 @@ namespace Purify
             row.Controls.Add(clearAll, 2, 0);
             card.Controls.Add(row, 0, 1);
 
-            options.Columns.Add("项目", 235);
-            options.Columns.Add("文件位置", 460);
+            options.Columns.Add("项目", S(235));
+            options.Columns.Add("文件位置", S(460));
             options.Margin = Padding.Empty;
             options.ForeColor = Ink;
             options.BorderStyle = BorderStyle.FixedSingle;
             card.Controls.Add(videoPreview, 0, 0);
             card.Controls.Add(options, 0, 2);
-            FormatCaption(count, new Padding(0, 8, 0, 0));
+            FormatCaption(count, Padding.Empty);
             card.Controls.Add(count, 0, 3);
             return card;
         }
@@ -158,30 +373,29 @@ namespace Purify
         private TableLayoutPanel ActivityCard()
         {
             var card = Card(false);
-            var row = Table(2);
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            row.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
-            var status = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            activityRow = Table(2);
+            activityRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            activityRow.RowStyles.Add(new RowStyle(SizeType.Absolute, S(35)));
+            statusPanel = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             FormatCaption(operation, Padding.Empty);
             operation.AutoEllipsis = true;
             operation.AutoSize = false;
             operation.TextAlign = ContentAlignment.MiddleLeft;
             operation.Dock = DockStyle.Fill;
-            status.Controls.Add(operation);
-            status.Controls.Add(progress);
-            row.Controls.Add(status, 0, 0);
+            statusPanel.Controls.Add(operation);
+            statusPanel.Controls.Add(progress);
+            activityRow.Controls.Add(statusPanel, 0, 0);
             var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
             actions.Controls.Add(restore);
             actions.Controls.Add(apply);
-            row.Controls.Add(actions, 1, 0);
-            card.Controls.Add(row, 0, 0);
-            var label = Heading("操作日志");
-            label.Margin = new Padding(0, 10, 0, 6);
-            card.Controls.Add(label, 0, 1);
+            activityRow.Controls.Add(actions, 1, 0);
+            card.Controls.Add(activityRow, 0, 0);
+            detailsLabel = Heading("操作日志");
+            card.Controls.Add(detailsLabel, 0, 1);
             details.BackColor = Field;
             details.ForeColor = Ink;
             details.Margin = Padding.Empty;
-            details.Height = 83;
+            details.Height = S(83);
             card.Controls.Add(details, 0, 2);
             return card;
         }
@@ -407,8 +621,8 @@ namespace Purify
 
         private void ResizeColumns()
         {
-            int width = options.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
-            if (width <= 0) return;
+            int width = options.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - S(2);
+            if (width <= 0 || options.Columns.Count < 2) return;
             options.Columns[0].Width = width * 34 / 100;
             options.Columns[1].Width = width - options.Columns[0].Width;
         }
@@ -429,20 +643,23 @@ namespace Purify
             return table;
         }
 
-        private static TableLayoutPanel Card(bool spaced)
+        private TableLayoutPanel Card(bool spaced)
         {
             var card = Table();
             card.BackColor = Color.White;
-            card.Padding = new Padding(16, 12, 16, 12);
-            card.Margin = new Padding(0, 0, 0, spaced ? 12 : 0);
+            card.Margin = Padding.Empty;
+            allCards.Add(card);
+            if (spaced) spacedCards.Add(card);
             return card;
         }
 
         private Label Heading(string text)
         {
-            return new Label {
-                Text = text, Font = new Font(Font.FontFamily, 11, FontStyle.Bold), AutoSize = true, Margin = new Padding(0, 0, 0, 8)
+            var label = new Label {
+                Text = text, Font = headingFont, AutoSize = true
             };
+            headings.Add(label);
+            return label;
         }
 
         private static void FormatCaption(Label label, Padding margin)

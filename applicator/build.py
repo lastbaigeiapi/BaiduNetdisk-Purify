@@ -51,9 +51,11 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     files = sorted((ROOT / "applicator").glob("*.cs"))
     key = ROOT / "installer" / "payload" / "scheme_pubkey.xml"
+    manifest = ROOT / "applicator" / "app.manifest"
     command = [
         str(args.compiler),
         "/nologo", "/utf8output", "/codepage:65001", "/langversion:5", "/target:winexe", "/platform:x64", "/optimize+",
+        "/win32manifest:" + str(manifest),
         "/out:" + str(output),
         "/resource:" + str(key) + ",SchemePublicKey",
         *("/reference:" + item for item in REFERENCES),
